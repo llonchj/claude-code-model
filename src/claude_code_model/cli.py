@@ -243,6 +243,7 @@ class ClaudeCodeCLI:
             "--model",
             self.model,
             "--no-session-persistence",
+            "--verbose",
             "-p",
         ]
 
