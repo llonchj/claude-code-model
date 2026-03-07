@@ -84,7 +84,7 @@ class TestCLIRunWithImages:
         assert "--input-format" in args
         assert "stream-json" in args
         assert "--output-format" in args
-        assert "json" in args
+        assert "stream-json" in args
 
     @pytest.mark.asyncio
     async def test_images_stdin_contains_image_data(self, cli: ClaudeCodeCLI) -> None:
@@ -149,13 +149,19 @@ class TestCLIRunWithImages:
         assert "--no-session-persistence" in args
 
     @pytest.mark.asyncio
-    async def test_images_parses_json_result(self, cli: ClaudeCodeCLI) -> None:
-        """JSON output format with 'result' key should be extracted."""
-        mock_proc = AsyncMock()
-        mock_proc.communicate.return_value = (
-            b'{"result": "A cat sitting on a mat"}',
-            b"",
+    async def test_images_parses_stream_json_result(self, cli: ClaudeCodeCLI) -> None:
+        """Stream-json assistant message should be extracted."""
+        stream_line = json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "A cat sitting on a mat"}],
+                },
+            }
         )
+        mock_proc = AsyncMock()
+        mock_proc.communicate.return_value = (stream_line.encode(), b"")
         mock_proc.returncode = 0
 
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
@@ -164,8 +170,8 @@ class TestCLIRunWithImages:
         assert result.stdout == "A cat sitting on a mat"
 
     @pytest.mark.asyncio
-    async def test_images_parses_json_content(self, cli: ClaudeCodeCLI) -> None:
-        """JSON output with 'content' key should be extracted."""
+    async def test_images_parses_legacy_content(self, cli: ClaudeCodeCLI) -> None:
+        """Legacy JSON with 'content' key should still be extracted."""
         mock_proc = AsyncMock()
         mock_proc.communicate.return_value = (
             b'{"content": "A dog playing"}',
@@ -219,62 +225,111 @@ class TestCLIRunWithImages:
 
 
 class TestParseJsonOutput:
-    """Test _parse_json_output static method."""
+    """Test _parse_json_output static method for stream-json format."""
 
     def test_empty_string(self) -> None:
         assert ClaudeCodeCLI._parse_json_output("") == ""
 
-    def test_result_key(self) -> None:
+    def test_stream_json_assistant_message(self) -> None:
+        """Standard stream-json assistant message format."""
+        line = json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Hello world"}],
+                },
+            }
+        )
+        assert ClaudeCodeCLI._parse_json_output(line) == "Hello world"
+
+    def test_stream_json_multiple_lines_uses_last_assistant(self) -> None:
+        """With multiple lines, use the last assistant message."""
+        lines = "\n".join(
+            [
+                json.dumps({"type": "system", "message": "init"}),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "first"}],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "final answer"}],
+                        },
+                    }
+                ),
+            ]
+        )
+        assert ClaudeCodeCLI._parse_json_output(lines) == "final answer"
+
+    def test_stream_json_multi_text_blocks(self) -> None:
+        """Assistant message with multiple text content blocks."""
+        line = json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Hello"},
+                        {"type": "text", "text": "World"},
+                    ],
+                },
+            }
+        )
+        assert ClaudeCodeCLI._parse_json_output(line) == "Hello\nWorld"
+
+    def test_stream_json_skips_non_text_blocks(self) -> None:
+        line = json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "name": "foo"},
+                        {"type": "text", "text": "Caption"},
+                    ],
+                },
+            }
+        )
+        assert ClaudeCodeCLI._parse_json_output(line) == "Caption"
+
+    def test_legacy_result_key(self) -> None:
+        """Legacy single-line JSON with result key still works."""
         assert ClaudeCodeCLI._parse_json_output('{"result": "hello"}') == "hello"
 
-    def test_content_key(self) -> None:
+    def test_legacy_content_key(self) -> None:
         assert ClaudeCodeCLI._parse_json_output('{"content": "world"}') == "world"
 
-    def test_result_takes_priority(self) -> None:
-        data = json.dumps({"result": "from result", "content": "from content"})
-        assert ClaudeCodeCLI._parse_json_output(data) == "from result"
+    def test_non_json_returned_raw(self) -> None:
+        assert ClaudeCodeCLI._parse_json_output("plain text") == "plain text"
 
     def test_unknown_json_returned_raw(self) -> None:
         raw = '{"foo": "bar"}'
         assert ClaudeCodeCLI._parse_json_output(raw) == raw
 
-    def test_non_json_returned_raw(self) -> None:
-        assert ClaudeCodeCLI._parse_json_output("plain text") == "plain text"
-
-    def test_array_response(self) -> None:
-        data = json.dumps([{"result": "last one"}])
-        assert ClaudeCodeCLI._parse_json_output(data) == "last one"
-
-    def test_array_uses_last_result(self) -> None:
-        data = json.dumps(
-            [
-                {"result": "first"},
-                {"result": "second"},
-            ]
+    def test_blank_lines_ignored(self) -> None:
+        lines = (
+            "\n\n"
+            + json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "ok"}],
+                    },
+                }
+            )
+            + "\n\n"
         )
-        assert ClaudeCodeCLI._parse_json_output(data) == "second"
-
-    def test_content_as_blocks(self) -> None:
-        data = json.dumps(
-            {
-                "content": [
-                    {"type": "text", "text": "Hello"},
-                    {"type": "text", "text": "World"},
-                ]
-            }
-        )
-        assert ClaudeCodeCLI._parse_json_output(data) == "Hello\nWorld"
-
-    def test_content_blocks_skips_non_text(self) -> None:
-        data = json.dumps(
-            {
-                "content": [
-                    {"type": "image", "data": "..."},
-                    {"type": "text", "text": "Caption"},
-                ]
-            }
-        )
-        assert ClaudeCodeCLI._parse_json_output(data) == "Caption"
+        assert ClaudeCodeCLI._parse_json_output(lines) == "ok"
 
 
 class TestModelImageExtraction:
@@ -398,11 +453,17 @@ class TestModelRequestWithImages:
 
         img = BinaryContent(data=b"\x89PNG", media_type="image/png")
 
-        mock_proc = AsyncMock()
-        mock_proc.communicate.return_value = (
-            b'{"result": "A colorful image"}',
-            b"",
+        stream_line = json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "A colorful image"}],
+                },
+            }
         )
+        mock_proc = AsyncMock()
+        mock_proc.communicate.return_value = (stream_line.encode(), b"")
         mock_proc.returncode = 0
 
         with patch(
