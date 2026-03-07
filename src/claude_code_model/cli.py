@@ -239,7 +239,7 @@ class ClaudeCodeCLI:
             "--input-format",
             "stream-json",
             "--output-format",
-            "json",
+            "stream-json",
             "--model",
             self.model,
             "--no-session-persistence",
@@ -323,28 +323,45 @@ class ClaudeCodeCLI:
 
     @staticmethod
     def _parse_json_output(raw: str) -> str:
-        """Extract response text from --output-format json output."""
+        """Extract response text from --output-format stream-json output.
+
+        Stream-json returns newline-delimited JSON messages. We look for
+        the last assistant-type message and extract its text content.
+        """
         raw = raw.strip()
         if not raw:
             return ""
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            return raw
 
-        # Unwrap array responses — take last result-type entry
-        if isinstance(data, list):
-            for item in reversed(data):
-                if isinstance(item, dict):
-                    text = ClaudeCodeCLI._extract_text_from_json(item)
+        # Stream-json: newline-delimited JSON messages
+        last_assistant_text: str | None = None
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
+
+            # Stream-json assistant message:
+            # {"type":"assistant","message":{"role":"assistant","content":[...]}}
+            if data.get("type") == "assistant":
+                message = data.get("message", {})
+                if isinstance(message, dict):
+                    text = ClaudeCodeCLI._extract_text_from_json(message)
                     if text is not None:
-                        return text
-            return raw
+                        last_assistant_text = text
+                continue
 
-        if isinstance(data, dict):
+            # Also handle result/content at top level (legacy compat)
             text = ClaudeCodeCLI._extract_text_from_json(data)
             if text is not None:
-                return text
+                last_assistant_text = text
+
+        if last_assistant_text is not None:
+            return last_assistant_text
 
         return raw
 
