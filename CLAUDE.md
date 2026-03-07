@@ -391,6 +391,28 @@ uv run ruff format src/ tests/ && uv run ruff check src/ tests/ && uv run mypy s
 - Run full test suite before submitting
 - **Run pre-commit validation before pushing**
 
+## Releasing to PyPI
+
+Publishing is automated via `.github/workflows/publish.yml`. **Do NOT use `twine upload` manually.**
+
+### Steps to release:
+1. Bump version in **both** `pyproject.toml` and `src/claude_code_model/__init__.py`
+2. Merge your PR to `master`
+3. Create a GitHub release with a tag matching the version (e.g., `v0.4.0`):
+   ```bash
+   gh release create v0.4.0 --title "v0.4.0 — Description" --notes "..." --target master
+   ```
+4. The publish workflow will automatically:
+   - Run full CI
+   - Verify the tag version matches `pyproject.toml`
+   - Publish to PyPI via trusted publishing (OIDC — no API token needed)
+
+### Manual publish (testing):
+```bash
+# Publish to TestPyPI via workflow_dispatch
+gh workflow run publish.yml -f test_pypi=true
+```
+
 ## Don'ts
 
 - Don't use `print()` for debugging (use logging or remove)
