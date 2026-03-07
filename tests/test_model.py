@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from pydantic_ai.models import ModelRequestParameters
+
 from claude_code_model.cli import ClaudeCodeCLI
-from claude_code_model.model import ClaudeCodeAgentModel, ClaudeCodeModel
+from claude_code_model.model import ClaudeCodeModel
 
 
 class TestClaudeCodeModel:
@@ -236,34 +238,33 @@ class TestClaudeCodeModel:
 
 
 class TestBuildPrompt:
-    """Test _build_prompt method."""
+    """Test ClaudeCodeModel._build_prompt method."""
 
     @pytest.fixture
-    def agent_model(self) -> ClaudeCodeAgentModel:
+    def model(self) -> ClaudeCodeModel:
         with patch(
             "claude_code_model.cli.shutil.which", return_value="/usr/bin/claude"
         ):
-            cli = ClaudeCodeCLI()
-        return ClaudeCodeAgentModel(
-            cli=cli,
+            return ClaudeCodeModel()
+
+    @staticmethod
+    def _no_tools_params() -> ModelRequestParameters:
+        return ModelRequestParameters(
             function_tools=[],
+            output_tools=None,
             allow_text_output=True,
-            output_tools=[],
+            output_mode="text",
         )
 
-    def test_system_prompt_in_instructions(
-        self, agent_model: ClaudeCodeAgentModel
-    ) -> None:
+    def test_system_prompt_in_instructions(self, model: ClaudeCodeModel) -> None:
         from pydantic_ai.messages import ModelRequest, SystemPromptPart
 
         messages = [ModelRequest(parts=[SystemPromptPart(content="Be helpful.")])]
-        prompt = agent_model._build_prompt(messages)
+        prompt = model._build_prompt(messages, self._no_tools_params())
         assert "## Instructions" in prompt
         assert "Be helpful." in prompt
 
-    def test_multiple_system_prompts_combined(
-        self, agent_model: ClaudeCodeAgentModel
-    ) -> None:
+    def test_multiple_system_prompts_combined(self, model: ClaudeCodeModel) -> None:
         from pydantic_ai.messages import ModelRequest, SystemPromptPart
 
         messages = [
@@ -274,35 +275,35 @@ class TestBuildPrompt:
                 ]
             )
         ]
-        prompt = agent_model._build_prompt(messages)
+        prompt = model._build_prompt(messages, self._no_tools_params())
         assert "Rule 1" in prompt
         assert "Rule 2" in prompt
 
-    def test_user_prompt_formatted(self, agent_model: ClaudeCodeAgentModel) -> None:
+    def test_user_prompt_formatted(self, model: ClaudeCodeModel) -> None:
         from pydantic_ai.messages import ModelRequest, UserPromptPart
 
         messages = [ModelRequest(parts=[UserPromptPart(content="Hello")])]
-        prompt = agent_model._build_prompt(messages)
+        prompt = model._build_prompt(messages, self._no_tools_params())
         assert "User: Hello" in prompt
 
-    def test_assistant_text_formatted(self, agent_model: ClaudeCodeAgentModel) -> None:
+    def test_assistant_text_formatted(self, model: ClaudeCodeModel) -> None:
         from pydantic_ai.messages import ModelResponse, TextPart
 
         messages = [ModelResponse(parts=[TextPart(content="Hi there")])]
-        prompt = agent_model._build_prompt(messages)
+        prompt = model._build_prompt(messages, self._no_tools_params())
         assert "Assistant: Hi there" in prompt
 
-    def test_tool_call_formatted(self, agent_model: ClaudeCodeAgentModel) -> None:
+    def test_tool_call_formatted(self, model: ClaudeCodeModel) -> None:
         from pydantic_ai.messages import ModelResponse, ToolCallPart
 
         messages = [
             ModelResponse(parts=[ToolCallPart(tool_name="search", args={"q": "test"})])
         ]
-        prompt = agent_model._build_prompt(messages)
+        prompt = model._build_prompt(messages, self._no_tools_params())
         assert "Assistant called: search" in prompt
         assert '"q"' in prompt
 
-    def test_tool_return_formatted(self, agent_model: ClaudeCodeAgentModel) -> None:
+    def test_tool_return_formatted(self, model: ClaudeCodeModel) -> None:
         from pydantic_ai.messages import ModelRequest, ToolReturnPart
 
         messages = [
@@ -310,18 +311,15 @@ class TestBuildPrompt:
                 parts=[ToolReturnPart(tool_name="search", content="found 3 results")]
             )
         ]
-        prompt = agent_model._build_prompt(messages)
+        prompt = model._build_prompt(messages, self._no_tools_params())
         assert "Tool Result (search):" in prompt
         assert "found 3 results" in prompt
 
-    def test_tools_section_when_tools_provided(self) -> None:
+    def test_tools_section_when_tools_provided(self, model: ClaudeCodeModel) -> None:
         from pydantic_ai.messages import ModelRequest, UserPromptPart
+        from pydantic_ai.models import ModelRequestParameters
         from pydantic_ai.tools import ToolDefinition
 
-        with patch(
-            "claude_code_model.cli.shutil.which", return_value="/usr/bin/claude"
-        ):
-            cli = ClaudeCodeCLI()
         tool = ToolDefinition(
             name="search",
             description="Search for files",
@@ -330,26 +328,25 @@ class TestBuildPrompt:
                 "properties": {"query": {"type": "string"}},
             },
         )
-        agent_model = ClaudeCodeAgentModel(
-            cli=cli,
+        params = ModelRequestParameters(
             function_tools=[tool],
+            output_tools=None,
             allow_text_output=True,
-            output_tools=[],
+            output_mode="text",
         )
         messages = [ModelRequest(parts=[UserPromptPart(content="Find files")])]
-        prompt = agent_model._build_prompt(messages)
+        prompt = model._build_prompt(messages, params)
         assert "## Available Tools" in prompt
         assert "search" in prompt
         assert "Search for files" in prompt
 
-    def test_result_schema_section_when_result_tools(self) -> None:
+    def test_result_schema_section_when_result_tools(
+        self, model: ClaudeCodeModel
+    ) -> None:
         from pydantic_ai.messages import ModelRequest, UserPromptPart
+        from pydantic_ai.models import ModelRequestParameters
         from pydantic_ai.tools import ToolDefinition
 
-        with patch(
-            "claude_code_model.cli.shutil.which", return_value="/usr/bin/claude"
-        ):
-            cli = ClaudeCodeCLI()
         output_tool = ToolDefinition(
             name="final_result",
             description="Return structured output",
@@ -358,26 +355,24 @@ class TestBuildPrompt:
                 "properties": {"answer": {"type": "string"}},
             },
         )
-        agent_model = ClaudeCodeAgentModel(
-            cli=cli,
+        params = ModelRequestParameters(
             function_tools=[],
-            allow_text_output=False,
             output_tools=[output_tool],
+            allow_text_output=False,
+            output_mode="text",
         )
         messages = [ModelRequest(parts=[UserPromptPart(content="Analyze")])]
-        prompt = agent_model._build_prompt(messages)
+        prompt = model._build_prompt(messages, params)
         assert "## Required Output Format" in prompt
 
-    def test_conversation_section_present(
-        self, agent_model: ClaudeCodeAgentModel
-    ) -> None:
+    def test_conversation_section_present(self, model: ClaudeCodeModel) -> None:
         from pydantic_ai.messages import ModelRequest, UserPromptPart
 
         messages = [ModelRequest(parts=[UserPromptPart(content="Hello")])]
-        prompt = agent_model._build_prompt(messages)
+        prompt = model._build_prompt(messages, self._no_tools_params())
         assert "## Conversation" in prompt
 
-    def test_full_conversation_flow(self, agent_model: ClaudeCodeAgentModel) -> None:
+    def test_full_conversation_flow(self, model: ClaudeCodeModel) -> None:
         from pydantic_ai.messages import (
             ModelRequest,
             ModelResponse,
@@ -396,7 +391,7 @@ class TestBuildPrompt:
             ModelResponse(parts=[TextPart(content="4")]),
             ModelRequest(parts=[UserPromptPart(content="Thanks!")]),
         ]
-        prompt = agent_model._build_prompt(messages)
+        prompt = model._build_prompt(messages, self._no_tools_params())
         assert "You are helpful." in prompt
         assert "User: What is 2+2?" in prompt
         assert "Assistant: 4" in prompt

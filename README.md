@@ -36,6 +36,7 @@ Meanwhile, your Claude Max subscription ($100-200/month) gives you **unlimited**
 | Cost | $3-15/M tokens | $0 (Max subscription) |
 | Structured output | Yes | Yes |
 | Tool calling | Yes | Yes |
+| Vision / images | Yes | Yes (binary only) |
 | Type safety | Yes | Yes |
 | Streaming | Yes | No |
 | Concurrent requests | Yes | No |
@@ -96,6 +97,27 @@ def get_weather(city: str) -> str:
 result = agent.run_sync("What's the weather in Tokyo?")
 # Agent calls get_weather("Tokyo") and uses the result
 ```
+
+### Vision / Image Input
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.messages import BinaryContent
+from claude_code_model import ClaudeCodeModel
+
+agent = Agent(
+    ClaudeCodeModel(),
+    system_prompt="Describe images concisely.",
+)
+
+# Load an image as binary content
+image = BinaryContent.from_path("photo.jpg")
+
+result = agent.run_sync(["What's in this image?", image])
+print(result.output)
+```
+
+Images are sent to the CLI via stdin JSON format using `--input-format stream-json`. Multiple images can be passed in a single message.
 
 ### Multi-Agent Systems
 
@@ -247,7 +269,7 @@ uv run python examples/multi_agent_comparison.py
 
 **No token counting** — CLI doesn't report token usage. `result.usage` returns zeros.
 
-**No images** — Text-only. CLI doesn't support image inputs.
+**Image URLs not supported** — Only binary image data (`BinaryContent`) is supported. `ImageUrl` references are not sent to the CLI.
 
 **Slower than API** — Each CLI invocation takes 2-10 seconds overhead. Multi-step tasks with tool calls take longer.
 

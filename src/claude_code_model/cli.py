@@ -4,13 +4,36 @@ from __future__ import annotations
 
 import asyncio
 from asyncio import subprocess as async_subprocess
+import json
 import logging
+import os
+import signal
 import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+async def _kill_process(proc: asyncio.subprocess.Process) -> None:
+    """Kill a subprocess tree and wait for it to exit."""
+    pid = proc.pid
+    if pid is None:
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        # Process already dead or not a group leader — fall back to direct kill
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except (asyncio.TimeoutError, ProcessLookupError):
+        pass
 
 
 class ClaudeCodeError(Exception):
@@ -80,12 +103,19 @@ class ClaudeCodeCLI:
                 )
                 logger.addHandler(handler)
 
-    async def run(self, prompt: str) -> CLIResult:
+    async def run(
+        self,
+        prompt: str,
+        *,
+        images: list[tuple[str, str]] | None = None,
+    ) -> CLIResult:
         """
         Execute claude CLI with prompt and return result.
 
         Args:
             prompt: The prompt to send to Claude
+            images: Optional list of (base64_data, media_type) tuples for image input.
+                When provided, uses stdin JSON format instead of text-only mode.
 
         Returns:
             CLIResult with stdout, stderr, exit_code
@@ -94,6 +124,9 @@ class ClaudeCodeCLI:
             ClaudeCodeTimeoutError: If command times out
             ClaudeCodeExecutionError: If command exits with non-zero code
         """
+        if images:
+            return await self._run_with_images(prompt, images)
+
         cmd = [
             str(self._executable),
             "-p",
@@ -123,6 +156,7 @@ class ClaudeCodeCLI:
                 stdout=async_subprocess.PIPE,
                 stderr=async_subprocess.PIPE,
                 cwd=self.cwd,
+                start_new_session=True,
             )
 
             if self.verbose:
@@ -135,12 +169,14 @@ class ClaudeCodeCLI:
                 timeout=self.timeout,
             )
         except asyncio.TimeoutError as e:
+            await _kill_process(proc)
             elapsed = time.perf_counter() - start_time
             logger.error("CLI timeout after %.1fs (limit: %ds)", elapsed, self.timeout)
             raise ClaudeCodeTimeoutError(
                 f"CLI timeout after {self.timeout} seconds"
             ) from e
         except asyncio.CancelledError:
+            await _kill_process(proc)
             elapsed = time.perf_counter() - start_time
             logger.warning("CLI request was cancelled after %.1fs", elapsed)
             raise
@@ -173,3 +209,161 @@ class ClaudeCodeCLI:
             exit_code=proc.returncode or 0,
             elapsed_seconds=elapsed,
         )
+
+    async def _run_with_images(
+        self,
+        prompt: str,
+        images: list[tuple[str, str]],
+    ) -> CLIResult:
+        """Execute CLI with image content via stdin JSON format."""
+        content_blocks: list[dict[str, Any]] = []
+        for base64_data, media_type in images:
+            content_blocks.append(
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": base64_data,
+                    },
+                }
+            )
+        content_blocks.append({"type": "text", "text": prompt})
+
+        stdin_data = (
+            json.dumps({"type": "user_message", "content": content_blocks}) + "\n"
+        )
+
+        cmd = [
+            str(self._executable),
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "json",
+            "--model",
+            self.model,
+            "--no-session-persistence",
+            "-p",
+        ]
+
+        if self.verbose:
+            logger.debug("=" * 60)
+            logger.debug("CLAUDE CLI REQUEST (with %d image(s))", len(images))
+            logger.debug("=" * 60)
+            logger.debug(
+                "Command: claude --input-format stream-json --model %s", self.model
+            )
+            logger.debug("Timeout: %d seconds", self.timeout)
+            logger.debug("Prompt (%d chars):\n%s", len(prompt), prompt[:2000])
+            logger.debug("-" * 60)
+
+        start_time = time.perf_counter()
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=async_subprocess.PIPE,
+                stdout=async_subprocess.PIPE,
+                stderr=async_subprocess.PIPE,
+                cwd=self.cwd,
+                start_new_session=True,
+            )
+
+            if self.verbose:
+                logger.debug(
+                    "Process started (PID: %s), sending image data...", proc.pid
+                )
+
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(input=stdin_data.encode()),
+                timeout=self.timeout,
+            )
+        except asyncio.TimeoutError as e:
+            await _kill_process(proc)
+            elapsed = time.perf_counter() - start_time
+            logger.error("CLI timeout after %.1fs (limit: %ds)", elapsed, self.timeout)
+            raise ClaudeCodeTimeoutError(
+                f"CLI timeout after {self.timeout} seconds"
+            ) from e
+        except asyncio.CancelledError:
+            await _kill_process(proc)
+            elapsed = time.perf_counter() - start_time
+            logger.warning("CLI request was cancelled after %.1fs", elapsed)
+            raise
+
+        elapsed = time.perf_counter() - start_time
+        raw_stdout = stdout_bytes.decode() if stdout_bytes else ""
+        stderr = stderr_bytes.decode() if stderr_bytes else ""
+
+        if proc.returncode != 0:
+            logger.error("CLI exited with code %s: %s", proc.returncode, stderr)
+            raise ClaudeCodeExecutionError(
+                f"CLI exited with code {proc.returncode}: {stderr}"
+            )
+
+        # Parse JSON output format to extract response text
+        stdout = self._parse_json_output(raw_stdout)
+
+        if self.verbose:
+            logger.debug("=" * 60)
+            logger.debug("CLAUDE CLI RESPONSE (took %.1fs)", elapsed)
+            logger.debug("=" * 60)
+            logger.debug("Exit code: %s", proc.returncode)
+            logger.debug("Stdout (%d chars):\n%s", len(stdout), stdout[:2000])
+            if stderr:
+                logger.debug("Stderr: %s", stderr)
+            logger.debug("-" * 60)
+
+        return CLIResult(
+            stdout=stdout,
+            stderr=stderr,
+            exit_code=proc.returncode or 0,
+            elapsed_seconds=elapsed,
+        )
+
+    @staticmethod
+    def _parse_json_output(raw: str) -> str:
+        """Extract response text from --output-format json output."""
+        raw = raw.strip()
+        if not raw:
+            return ""
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+
+        # Unwrap array responses — take last result-type entry
+        if isinstance(data, list):
+            for item in reversed(data):
+                if isinstance(item, dict):
+                    text = ClaudeCodeCLI._extract_text_from_json(item)
+                    if text is not None:
+                        return text
+            return raw
+
+        if isinstance(data, dict):
+            text = ClaudeCodeCLI._extract_text_from_json(data)
+            if text is not None:
+                return text
+
+        return raw
+
+    @staticmethod
+    def _extract_text_from_json(data: dict[str, Any]) -> str | None:
+        """Extract text content from a JSON response object."""
+        # {"result": "text"}
+        if "result" in data:
+            return str(data["result"])
+        # {"content": "text"} or {"content": [{"type": "text", "text": "..."}]}
+        if "content" in data:
+            content = data["content"]
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                text_parts = []
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        text_parts.append(str(block.get("text", "")))
+                if text_parts:
+                    return "\n".join(text_parts)
+        return None

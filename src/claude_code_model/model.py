@@ -7,15 +7,21 @@ import json
 import logging
 from pathlib import Path
 import re
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic_ai.builtin_tools import AbstractBuiltinTool
 from pydantic_ai.messages import (
+    AudioUrl,
+    BinaryContent,
+    DocumentUrl,
+    ImageUrl,
     ModelMessage,
     ModelResponse,
     ModelResponsePart,
     TextPart,
     ToolCallPart,
+    VideoUrl,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
@@ -27,20 +33,20 @@ from claude_code_model.cli import ClaudeCodeCLI
 logger = logging.getLogger(__name__)
 
 
-def extract_json(content: str) -> dict[str, Any] | None:
+def extract_json(content: str) -> dict[str, Any] | list[Any] | None:
     """
-    Extract JSON object from response content.
+    Extract JSON object or array from response content.
 
     Tries in order:
     1. Direct JSON parse
     2. Markdown code block
-    3. Embedded {...} in text
+    3. Embedded {...} or [...] in text
 
     Args:
         content: Raw response string
 
     Returns:
-        Parsed dict or None if no valid JSON object found
+        Parsed dict/list or None if no valid JSON found
     """
     content = content.strip()
     if not content:
@@ -58,21 +64,33 @@ def extract_json(content: str) -> dict[str, Any] | None:
         if result is not None:
             return result
 
-    # Try 3: Find embedded JSON object
-    obj_str = _find_json_object(content)
-    if obj_str:
-        result = _try_parse_json(obj_str)
-        if result is not None:
-            return result
+    # Try 3: Find embedded JSON — try whichever delimiter appears first
+    obj_start = content.find("{")
+    arr_start = content.find("[")
+
+    if arr_start != -1 and (obj_start == -1 or arr_start < obj_start):
+        # Array appears first
+        arr_str = _find_json_array(content)
+        if arr_str:
+            result = _try_parse_json(arr_str)
+            if result is not None:
+                return result
+
+    if obj_start != -1:
+        obj_str = _find_json_object(content)
+        if obj_str:
+            result = _try_parse_json(obj_str)
+            if result is not None:
+                return result
 
     return None
 
 
-def _try_parse_json(text: str) -> dict[str, Any] | None:
-    """Try to parse text as JSON, return dict or None."""
+def _try_parse_json(text: str) -> dict[str, Any] | list[Any] | None:
+    """Try to parse text as JSON, return dict/list or None."""
     try:
         parsed = json.loads(text)
-        if isinstance(parsed, dict):
+        if isinstance(parsed, (dict, list)):
             return parsed
     except json.JSONDecodeError:
         pass
@@ -124,6 +142,42 @@ def _find_json_object(content: str) -> str | None:
     return None
 
 
+def _find_json_array(content: str) -> str | None:
+    """Find balanced [...] in content."""
+    start = content.find("[")
+    if start == -1:
+        return None
+
+    depth = 0
+    in_string = False
+    escape_next = False
+
+    for i, char in enumerate(content[start:], start):
+        if escape_next:
+            escape_next = False
+            continue
+
+        if char == "\\" and in_string:
+            escape_next = True
+            continue
+
+        if char == '"' and not escape_next:
+            in_string = not in_string
+            continue
+
+        if in_string:
+            continue
+
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                return content[start : i + 1]
+
+    return None
+
+
 @dataclass
 class ParsedToolCall:
     """Parsed tool call from model response."""
@@ -137,8 +191,8 @@ def extract_tool_calls(content: str) -> list[ParsedToolCall]:
     Extract tool calls from response content.
 
     Detects formats:
-    1. TOOL_CALL: name({"arg": "val"})
-    2. <tool_call name="name">{"arg": "val"}</tool_call>
+    1. TOOL_CALL: name({...})  — uses balanced brace matching for JSON
+    2. <tool_call name="name">{...}</tool_call>
 
     Args:
         content: Raw response string
@@ -148,23 +202,27 @@ def extract_tool_calls(content: str) -> list[ParsedToolCall]:
     """
     calls: list[ParsedToolCall] = []
 
-    # Pattern 1: TOOL_CALL: name({...})
-    pattern1 = r"TOOL_CALL:\s*(\w+)\((\{.*?\})\)"
-    for match in re.finditer(pattern1, content, re.DOTALL):
+    # Pattern 1: TOOL_CALL: name( — then use balanced brace matcher for JSON
+    pattern1 = r"TOOL_CALL:\s*(\w+)\("
+    for match in re.finditer(pattern1, content):
         name = match.group(1)
-        args_str = match.group(2)
-        args = _try_parse_json(args_str)
-        if args is not None:
-            calls.append(ParsedToolCall(name=name, args=args))
+        rest = content[match.end() :]
+        json_str = _find_json_object(rest)
+        if json_str is not None:
+            parsed = _try_parse_json(json_str)
+            if isinstance(parsed, dict):
+                calls.append(ParsedToolCall(name=name, args=parsed))
 
-    # Pattern 2: <tool_call name="name">{...}</tool_call>
+    # Pattern 2: <tool_call name="name">...</tool_call>
     pattern2 = r'<tool_call\s+name="(\w+)">(.*?)</tool_call>'
     for match in re.finditer(pattern2, content, re.DOTALL):
         name = match.group(1)
         args_str = match.group(2).strip()
-        args = _try_parse_json(args_str)
-        if args is not None:
-            calls.append(ParsedToolCall(name=name, args=args))
+        json_str = _find_json_object(args_str)
+        if json_str is not None:
+            parsed = _try_parse_json(json_str)
+            if isinstance(parsed, dict):
+                calls.append(ParsedToolCall(name=name, args=parsed))
 
     return calls
 
@@ -302,7 +360,8 @@ class ClaudeCodeModel(Model):
                 )
 
         prompt = self._build_prompt(messages, model_request_parameters)
-        result = await self._cli.run(prompt)
+        images = self._extract_images(messages)
+        result = await self._cli.run(prompt, images=images or None)
         self._total_time += result.elapsed_seconds
 
         parts: list[ModelResponsePart] = []
@@ -366,6 +425,58 @@ class ClaudeCodeModel(Model):
             usage=RequestUsage(input_tokens=0, output_tokens=0),
         )
 
+    def _extract_images(self, messages: list[ModelMessage]) -> list[tuple[str, str]]:
+        """Extract image data from messages.
+
+        Returns:
+            List of (base64_data, media_type) tuples
+        """
+        from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+        images: list[tuple[str, str]] = []
+        for msg in messages:
+            if not isinstance(msg, ModelRequest):
+                continue
+            for part in msg.parts:
+                if not isinstance(part, UserPromptPart):
+                    continue
+                if isinstance(part.content, str):
+                    continue
+                for item in part.content:
+                    if isinstance(item, BinaryContent) and item.is_image:
+                        images.append((item.base64, item.media_type))
+                    elif isinstance(item, ImageUrl):
+                        logger.warning(
+                            "ImageUrl not supported by CLI — only BinaryContent "
+                            "images are sent. URL: %s",
+                            item.url,
+                        )
+                    elif isinstance(item, (AudioUrl, DocumentUrl, VideoUrl)):
+                        logger.warning(
+                            "%s not supported by CLI, skipping",
+                            type(item).__name__,
+                        )
+                    elif isinstance(item, BinaryContent) and not item.is_image:
+                        logger.warning(
+                            "Non-image BinaryContent (%s) not supported by CLI, "
+                            "skipping",
+                            item.media_type,
+                        )
+        return images
+
+    @staticmethod
+    def _extract_user_text(
+        content: str | Sequence[Any],
+    ) -> str:
+        """Extract text from UserPromptPart content (str or multimodal sequence)."""
+        if isinstance(content, str):
+            return content
+        text_parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                text_parts.append(item)
+        return " ".join(text_parts) if text_parts else "[image]"
+
     def _build_prompt(
         self,
         messages: list[ModelMessage],
@@ -390,7 +501,8 @@ class ClaudeCodeModel(Model):
                     if isinstance(req_part, SystemPromptPart):
                         system_parts.append(req_part.content)
                     elif isinstance(req_part, UserPromptPart):
-                        conversation_parts.append(f"User: {req_part.content}")
+                        text = self._extract_user_text(req_part.content)
+                        conversation_parts.append(f"User: {text}")
                     elif isinstance(req_part, ToolReturnPart):
                         conversation_parts.append(
                             f"Tool Result ({req_part.tool_name}): {req_part.content}"
@@ -518,7 +630,8 @@ class ClaudeCodeAgentModel:
                     if isinstance(req_part, SystemPromptPart):
                         system_parts.append(req_part.content)
                     elif isinstance(req_part, UserPromptPart):
-                        conversation_parts.append(f"User: {req_part.content}")
+                        text = ClaudeCodeModel._extract_user_text(req_part.content)
+                        conversation_parts.append(f"User: {text}")
                     elif isinstance(req_part, ToolReturnPart):
                         conversation_parts.append(
                             f"Tool Result ({req_part.tool_name}): {req_part.content}"

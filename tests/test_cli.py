@@ -218,10 +218,28 @@ class TestClaudeCodeCLIRun:
         mock_proc = AsyncMock()
         mock_proc.communicate.side_effect = asyncio.TimeoutError()
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=mock_proc),
+            patch("claude_code_model.cli._kill_process", new_callable=AsyncMock),
+        ):
             with pytest.raises(ClaudeCodeTimeoutError) as exc_info:
                 await cli.run("test")
         assert "timeout" in str(exc_info.value).lower()
+
+    @pytest.mark.asyncio
+    async def test_timeout_kills_subprocess(self, cli: ClaudeCodeCLI) -> None:
+        mock_proc = AsyncMock()
+        mock_proc.communicate.side_effect = asyncio.TimeoutError()
+        mock_kill = AsyncMock()
+
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=mock_proc),
+            patch("claude_code_model.cli._kill_process", mock_kill),
+        ):
+            with pytest.raises(ClaudeCodeTimeoutError):
+                await cli.run("test")
+
+        mock_kill.assert_called_once_with(mock_proc)
 
     @pytest.mark.asyncio
     async def test_nonzero_exit_raises_exception(self, cli: ClaudeCodeCLI) -> None:

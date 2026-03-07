@@ -58,6 +58,15 @@ class TestExtractJson:
         content = '{"users": [{"name": "a"}, {"name": "b"}]}'
         assert extract_json(content) == {"users": [{"name": "a"}, {"name": "b"}]}
 
+    # List root
+    def test_json_list_root(self) -> None:
+        content = '[{"name": "a"}, {"name": "b"}]'
+        assert extract_json(content) == [{"name": "a"}, {"name": "b"}]
+
+    def test_json_list_embedded_in_text(self) -> None:
+        content = 'Here are results:\n[{"id": 1}]\nDone.'
+        assert extract_json(content) == [{"id": 1}]
+
     # Edge cases
     def test_empty_string_returns_none(self) -> None:
         assert extract_json("") is None
@@ -74,9 +83,8 @@ class TestExtractJson:
     def test_unclosed_brace_returns_none(self) -> None:
         assert extract_json('{"key": "value"') is None
 
-    def test_json_array_at_root_returns_none(self) -> None:
-        # We only extract objects, not arrays at root level
-        assert extract_json("[1, 2, 3]") is None
+    def test_json_array_at_root(self) -> None:
+        assert extract_json("[1, 2, 3]") == [1, 2, 3]
 
     def test_json_with_special_chars(self) -> None:
         content = '{"msg": "hello\\nworld"}'
@@ -162,6 +170,18 @@ class TestExtractToolCalls:
         calls = extract_tool_calls(content)
         assert len(calls) == 1
         assert calls[0].args == {"data": {"nested": "value"}}
+
+    def test_tool_call_with_brace_in_string_value(self) -> None:
+        content = 'TOOL_CALL: run({"code": "if (x) { return }"})'
+        calls = extract_tool_calls(content)
+        assert len(calls) == 1
+        assert calls[0].args == {"code": "if (x) { return }"}
+
+    def test_tool_call_with_paren_in_string_value(self) -> None:
+        content = 'TOOL_CALL: run({"msg": "hello()"})'
+        calls = extract_tool_calls(content)
+        assert len(calls) == 1
+        assert calls[0].args == {"msg": "hello()"}
 
 
 class TestParsedToolCall:
