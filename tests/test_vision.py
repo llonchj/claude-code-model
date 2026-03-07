@@ -93,8 +93,13 @@ class TestCLIRunWithImages:
     @pytest.mark.asyncio
     async def test_images_stdin_contains_image_data(self, cli: ClaudeCodeCLI) -> None:
         """Stdin should contain image content blocks as JSON."""
+        written: list[bytes] = []
+        mock_stdin = AsyncMock()
+        mock_stdin.write = lambda data: written.append(data)  # type: ignore[assignment]
+
         mock_proc = AsyncMock()
-        mock_proc.communicate.return_value = (b'{"result": "ok"}', b"")
+        mock_proc.stdin = mock_stdin
+        mock_proc.communicate.return_value = (b'{"type":"result","result":"ok"}', b"")
         mock_proc.returncode = 0
 
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
@@ -103,8 +108,7 @@ class TestCLIRunWithImages:
                 images=[(TINY_PNG, "image/png")],
             )
 
-        stdin_bytes = mock_proc.communicate.call_args[1]["input"]
-        stdin_data = json.loads(stdin_bytes.decode())
+        stdin_data = json.loads(b"".join(written).decode())
         assert stdin_data["type"] == "user_message"
         assert len(stdin_data["content"]) == 2  # 1 image + 1 text
         assert stdin_data["content"][0]["type"] == "image"
@@ -117,8 +121,13 @@ class TestCLIRunWithImages:
     @pytest.mark.asyncio
     async def test_multiple_images(self, cli: ClaudeCodeCLI) -> None:
         """Multiple images should create multiple content blocks."""
+        written: list[bytes] = []
+        mock_stdin = AsyncMock()
+        mock_stdin.write = lambda data: written.append(data)  # type: ignore[assignment]
+
         mock_proc = AsyncMock()
-        mock_proc.communicate.return_value = (b'{"result": "ok"}', b"")
+        mock_proc.stdin = mock_stdin
+        mock_proc.communicate.return_value = (b'{"type":"result","result":"ok"}', b"")
         mock_proc.returncode = 0
 
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
@@ -130,8 +139,7 @@ class TestCLIRunWithImages:
                 ],
             )
 
-        stdin_bytes = mock_proc.communicate.call_args[1]["input"]
-        stdin_data = json.loads(stdin_bytes.decode())
+        stdin_data = json.loads(b"".join(written).decode())
         assert len(stdin_data["content"]) == 3  # 2 images + 1 text
         assert stdin_data["content"][0]["source"]["media_type"] == "image/png"
         assert stdin_data["content"][1]["source"]["media_type"] == "image/jpeg"

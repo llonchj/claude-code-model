@@ -274,8 +274,17 @@ class ClaudeCodeCLI:
                     "Process started (PID: %s), sending image data...", proc.pid
                 )
 
+            # Write input and close stdin so the CLI starts processing.
+            # Cannot use proc.communicate(input=...) because the CLI
+            # needs stdin closed before it produces any stdout.
+            assert proc.stdin is not None
+            proc.stdin.write(stdin_data.encode())
+            await proc.stdin.drain()
+            proc.stdin.close()
+            await proc.stdin.wait_closed()
+
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(input=stdin_data.encode()),
+                proc.communicate(),
                 timeout=self.timeout,
             )
         except asyncio.TimeoutError as e:
