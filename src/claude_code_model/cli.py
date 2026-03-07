@@ -240,11 +240,10 @@ class ClaudeCodeCLI:
             "stream-json",
             "--output-format",
             "stream-json",
+            "--verbose",
             "--model",
             self.model,
             "--no-session-persistence",
-            "--verbose",
-            "-p",
         ]
 
         if self.verbose:
@@ -327,14 +326,13 @@ class ClaudeCodeCLI:
         """Extract response text from --output-format stream-json output.
 
         Stream-json returns newline-delimited JSON messages. We look for
-        the last assistant-type message and extract its text content.
+        the {"type":"result","result":"..."} message and extract the result.
         """
         raw = raw.strip()
         if not raw:
             return ""
 
         # Stream-json: newline-delimited JSON messages
-        last_assistant_text: str | None = None
         for line in raw.splitlines():
             line = line.strip()
             if not line:
@@ -346,23 +344,9 @@ class ClaudeCodeCLI:
             if not isinstance(data, dict):
                 continue
 
-            # Stream-json assistant message:
-            # {"type":"assistant","message":{"role":"assistant","content":[...]}}
-            if data.get("type") == "assistant":
-                message = data.get("message", {})
-                if isinstance(message, dict):
-                    text = ClaudeCodeCLI._extract_text_from_json(message)
-                    if text is not None:
-                        last_assistant_text = text
-                continue
-
-            # Also handle result/content at top level (legacy compat)
-            text = ClaudeCodeCLI._extract_text_from_json(data)
-            if text is not None:
-                last_assistant_text = text
-
-        if last_assistant_text is not None:
-            return last_assistant_text
+            # Result message: {"type":"result","result":"text response"}
+            if data.get("type") == "result" and "result" in data:
+                return str(data["result"])
 
         return raw
 
