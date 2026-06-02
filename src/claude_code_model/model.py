@@ -10,7 +10,7 @@ import re
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from pydantic_ai.builtin_tools import AbstractBuiltinTool
+from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.messages import (
     AudioUrl,
     BinaryContent,
@@ -308,8 +308,8 @@ class ClaudeCodeModel(Model):
         return "claude-code"
 
     @classmethod
-    def supported_builtin_tools(cls) -> frozenset[type[AbstractBuiltinTool]]:
-        """Claude Code supports no builtin tools."""
+    def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
+        """Claude Code supports no native tools."""
         return frozenset()
 
     async def request(
